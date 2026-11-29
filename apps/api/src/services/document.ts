@@ -1,0 +1,761 @@
+import {
+  PDFDocument,
+  type Color,
+  type PDFFont,
+  type PDFPage,
+  rgb,
+  StandardFonts,
+} from "pdf-lib";
+import sharp from "sharp";
+import { loadAsset, type Asset } from "./assets";
+import type { PortfolioData } from "./portfolio-data";
+
+const PAGE_WIDTH = 595.28;
+const PAGE_HEIGHT = 841.89;
+const MARGIN = 48;
+const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
+const MAX_ANNEX_PAGES = 40;
+
+const INK = rgb(0.09, 0.11, 0.14);
+const SOFT = rgb(0.36, 0.4, 0.45);
+const ACCENT = rgb(0.11, 0.24, 0.37);
+const RULE = rgb(0.78, 0.8, 0.83);
+const HIGHLIGHT = rgb(0.72, 0.55, 0.15);
+
+type FontKey = "regular" | "bold" | "mono";
+type FieldNote = {
+  src: string;
+  alt: string;
+  index: string;
+  meta: string;
+  caption: string;
+};
+type Annex = { label: string; url: string; publicId: string | null };
+
+function asText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function safeText(value: string): string {
+  return value
+    .replaceAll("\r\n", "\n")
+    .replace(/[\u2018\u2019\u201a\u201b]/g, "'")
+    .replace(/[\u201c\u201d\u201e]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/[\u2022\u25a0\u25cf]/g, "-")
+    .replace(/[^\x20-\x7e\xa0-\xff]/g, "?")
+    .trim();
+}
+
+function wrapText(text: string, font: PDFFont, size: number, width: number) {
+  const lines: string[] = [];
+
+  for (const paragraph of text.split("\n")) {
+    const words = paragraph.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      lines.push("");
+      continue;
+    }
+
+    let line = "";
+    for (const word of words) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (!line || font.widthOfTextAtSize(candidate, size) <= width) {
+        line = candidate;
+      } else {
+        lines.push(line);
+        line = word;
+      }
+    }
+    if (line) lines.push(line);
+  }
+
+  return lines.flatMap((line) => {
+    if (font.widthOfTextAtSize(line, size) <= width) return [line];
+
+    const parts: string[] = [];
+    let part = "";
+    for (const character of line) {
+      if (part && font.widthOfTextAtSize(part + character, size) > width) {
+        parts.push(part);
+        part = character;
+      } else {
+        part += character;
+      }
+    }
+    if (part) parts.push(part);
+    return parts;
+  });
+}
+
+function isPdf(bytes: Buffer) {
+  return bytes.subarray(0, 5).toString("latin1") === "%PDF-";
+}
+
+async function prepareImage(
+  asset: Asset,
+): Promise<{ bytes: Uint8Array; format: "jpg" | "png" } | null> {
+  try {
+    const metadata = await sharp(asset.bytes).metadata();
+    const usePng = metadata.hasAlpha === true || metadata.format === "png";
+    const pipeline = sharp(asset.bytes)
+      .rotate()
+      .resize({ width: 1600, withoutEnlargement: true });
+    const bytes = usePng
+      ? await pipeline.png({ compressionLevel: 8 }).toBuffer()
+      : await pipeline.jpeg({ quality: 82 }).toBuffer();
+
+    return { bytes, format: usePng ? "png" : "jpg" };
+  } catch {
+    return null;
+  }
+}
+
+class DocumentBuilder {
+  private doc!: PDFDocument;
+  private page!: PDFPage;
+  private y = MARGIN;
+  private regular!: PDFFont;
+  private bold!: PDFFont;
+  private mono!: PDFFont;
+  private sections: { title: string; page: number }[] = [];
+  private createdPages: PDFPage[] = [];
+
+  private constructor() {}
+
+  static async create() {
+    const builder = new DocumentBuilder();
+    builder.doc = await PDFDocument.create();
+    builder.regular = await builder.doc.embedFont(StandardFonts.Helvetica);
+    builder.bold = await builder.doc.embedFont(StandardFonts.HelveticaBold);
+    builder.mono = await builder.doc.embedFont(StandardFonts.Courier);
+    builder.newPage();
+    return builder;
+  }
+
+  private font(key: FontKey) {
+    return key === "bold" ? this.bold : key === "mono" ? this.mono : this.regular;
+  }
+
+  private newPage() {
+    this.page = this.doc.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+    this.createdPages.push(this.page);
+    this.y = MARGIN;
+  }
+
+  private ensure(height: number) {
+    if (this.y + height > PAGE_HEIGHT - MARGIN) {
+      this.newPage();
+    }
+  }
+
+  text(
+    value: string,
+    options: {
+      size?: number;
+      font?: FontKey;
+      color?: Color;
+      x?: number;
+      width?: number;
+      gap?: number;
+    } = {},
+  ) {
+    const size = options.size ?? 10;
+    const font = this.font(options.font ?? "regular");
+    const clean = safeText(value);
+
+    if (!clean) {
+      this.y += size * 0.7;
+      return;
+    }
+
+    for (const line of wrapText(
+      clean,
+      font,
+      size,
+      options.width ?? CONTENT_WIDTH,
+    )) {
+      if (!line) {
+        this.y += size * 0.7;
+        continue;
+      }
+
+      this.ensure(size * 1.6);
+      this.page.drawText(line, {
+        x: options.x ?? MARGIN,
+        y: PAGE_HEIGHT - this.y - size,
+        size,
+        font,
+        color: options.color ?? INK,
+      });
+      this.y += size * (options.gap ?? 1.45);
+    }
+  }
+
+  spacer(height = 8) {
+    this.ensure(height);
+    this.y += height;
+  }
+
+  rule(color: Color = RULE) {
+    this.ensure(10);
+    const lineY = PAGE_HEIGHT - this.y;
+    this.page.drawLine({
+      start: { x: MARGIN, y: lineY },
+      end: { x: PAGE_WIDTH - MARGIN, y: lineY },
+      thickness: 0.7,
+      color,
+    });
+    this.y += 10;
+  }
+
+  kicker(value: string) {
+    this.ensure(14);
+    this.page.drawText(safeText(value.toUpperCase()), {
+      x: MARGIN,
+      y: PAGE_HEIGHT - this.y - 8,
+      size: 8,
+      font: this.mono,
+      color: ACCENT,
+    });
+    this.y += 14;
+  }
+
+  section(title: string) {
+    this.newPage();
+    this.sections.push({ title, page: this.doc.getPageCount() - 1 });
+    this.kicker("AZANAI - DOSSIER DE CANDIDATURE");
+    this.text(title, { size: 19, font: "bold", gap: 1.2 });
+    this.rule(ACCENT);
+    this.spacer(4);
+  }
+
+  subheading(title: string) {
+    this.ensure(30);
+    this.y += 6;
+    this.text(safeText(title.toUpperCase()), {
+      size: 10,
+      font: "bold",
+      color: ACCENT,
+    });
+  }
+
+  twoColumn(label: string, value: string) {
+    const startY = this.y;
+    const valueX = MARGIN + 140;
+
+    this.text(label, {
+      size: 8,
+      font: "mono",
+      color: SOFT,
+      width: 130,
+      gap: 1.35,
+    });
+    const labelEnd = this.y;
+    this.y = startY;
+    this.text(value, { x: valueX, width: CONTENT_WIDTH - 140, size: 10 });
+    this.y = Math.max(labelEnd, this.y);
+  }
+
+  bullet(value: string) {
+    this.text(`- ${value}`, { x: MARGIN + 8, width: CONTENT_WIDTH - 8 });
+  }
+
+  ticks(count: number) {
+    const value = Math.max(0, Math.min(5, count));
+    this.ensure(16);
+    const baseY = PAGE_HEIGHT - this.y - 9;
+
+    for (let index = 0; index < 5; index += 1) {
+      this.page.drawRectangle({
+        x: MARGIN + 140 + index * 13,
+        y: baseY,
+        width: 8,
+        height: 8,
+        color: index < value ? ACCENT : undefined,
+        borderColor: ACCENT,
+        borderWidth: 0.7,
+      });
+    }
+    this.y += 16;
+  }
+
+  async image(asset: Asset | null, maxWidth: number, maxHeight: number) {
+    if (!asset) return false;
+
+    const prepared = await prepareImage(asset);
+    if (!prepared) return false;
+
+    let image;
+    try {
+      image =
+        prepared.format === "jpg"
+          ? await this.doc.embedJpg(prepared.bytes)
+          : await this.doc.embedPng(prepared.bytes);
+    } catch {
+      return false;
+    }
+
+    const scale = Math.min(maxWidth / image.width, maxHeight / image.height);
+    const width = image.width * scale;
+    const height = image.height * scale;
+
+    this.ensure(height + 12);
+    this.page.drawImage(image, {
+      x: MARGIN,
+      y: PAGE_HEIGHT - this.y - height,
+      width,
+      height,
+    });
+    this.y += height + 12;
+    return true;
+  }
+
+  private fieldNotes(profile: NonNullable<PortfolioData["profile"]>) {
+    const raw = profile.fieldNotes;
+
+    if (Array.isArray(raw)) {
+      return raw
+        .filter((item) => typeof item === "object" && item !== null)
+        .map((item) => {
+          const record = item as Record<string, unknown>;
+          return {
+            src: asText(record.src),
+            alt: asText(record.alt),
+            index: asText(record.index),
+            meta: asText(record.meta),
+            caption: asText(record.caption),
+          };
+        })
+        .filter((note) => note.src) as FieldNote[];
+    }
+
+    const values = profile as unknown as Record<string, unknown>;
+    return [1, 2, 3]
+      .map((number) => ({
+        src: asText(values[`fieldNote${number}Src`]),
+        alt: asText(values[`fieldNote${number}Alt`]),
+        index: asText(values[`fieldNote${number}Index`]),
+        meta: asText(values[`fieldNote${number}Meta`]),
+        caption: asText(values[`fieldNote${number}Caption`]),
+      }))
+      .filter((note) => note.src) as FieldNote[];
+  }
+
+  async build(data: PortfolioData) {
+    const { profile, education, experiences, training, skills, projects } = data;
+    if (!profile) {
+      throw new Error("Le profil est requis pour générer le document.");
+    }
+
+    const annexes: Annex[] = [];
+
+    this.kicker("DOSSIER DE CANDIDATURE - PL-2026");
+    this.spacer(18);
+    this.text(profile.lastName.toUpperCase(), {
+      size: 34,
+      font: "bold",
+      gap: 1.05,
+    });
+    this.text(profile.firstName, { size: 24, gap: 1.2 });
+    this.spacer(6);
+    this.rule(HIGHLIGHT);
+    this.text(profile.role, { size: 14, font: "bold", color: ACCENT });
+    this.spacer(10);
+    this.twoColumn("Candidat", profile.fullName);
+    this.twoColumn("Localisation", profile.location);
+    this.twoColumn("Formation", `${profile.degree} - ${profile.school}`);
+    this.twoColumn("Contact", `${profile.email} - ${profile.phone}`);
+    this.spacer(8);
+    this.subheading("Objectif");
+    this.text(profile.objective, { size: 10 });
+
+    const portrait =
+      (await loadAsset(profile.avatarUrl, profile.avatarPublicId)) ??
+      (await loadAsset(profile.heroImageSrc, null));
+    if (portrait) {
+      this.spacer(8);
+      await this.image(portrait, 230, 190);
+    }
+
+    this.spacer(8);
+    this.text(
+      `Document généré le ${new Intl.DateTimeFormat("fr-FR", { dateStyle: "long" }).format(new Date())}`,
+      { size: 8, font: "mono", color: SOFT },
+    );
+
+    this.section("01 - Profil et intention");
+    this.subheading("Identite");
+    this.twoColumn("Nom complet", profile.fullName);
+    this.twoColumn("Role", profile.role);
+    this.twoColumn("Etablissement", profile.school);
+    this.twoColumn("Diplome", profile.degree);
+    this.twoColumn("Localisation", profile.location);
+    this.spacer(6);
+    this.subheading("Note d'intention");
+    for (const paragraph of [profile.statement, profile.intro, profile.method]) {
+      if (paragraph) {
+        this.text(paragraph);
+        this.spacer(4);
+      }
+    }
+
+    this.section("02 - Registre terrain");
+    if (profile.registerTitle) {
+      this.text(profile.registerTitle, { size: 12, font: "bold" });
+    }
+    if (profile.registerNote) {
+      this.text(profile.registerNote, { size: 9, color: SOFT });
+    }
+    this.spacer(4);
+    const notes = this.fieldNotes(profile);
+    if (!notes.length) {
+      this.text("Aucune photo de terrain enregistree.", { color: SOFT });
+    }
+    for (const note of notes) {
+      this.subheading(
+        note.index ? `${note.index} - ${note.alt || "Photo de terrain"}` : note.alt || "Photo de terrain",
+      );
+      await this.image(await loadAsset(note.src, null), 300, 210);
+      if (note.meta) this.text(note.meta, { size: 9, color: SOFT });
+      if (note.caption) this.text(note.caption, { size: 10 });
+      this.spacer(4);
+    }
+
+    this.section("03 - Projets et planches");
+    if (profile.projectsTitle) {
+      this.text(profile.projectsTitle, { size: 12, font: "bold" });
+    }
+    if (profile.projectsIntro) {
+      this.text(profile.projectsIntro, { size: 9, color: SOFT });
+    }
+    if (!projects.length) {
+      this.text("Aucun projet enregistre.", { color: SOFT });
+    }
+
+    for (const project of projects) {
+      this.section(`${project.plate} - ${project.title}`);
+      this.twoColumn("Categorie", project.category);
+      this.twoColumn("Periode", project.period);
+      this.twoColumn("Role", project.role);
+      this.twoColumn("Outils", project.tools.join(", "));
+      this.spacer(4);
+      this.subheading("Resume");
+      this.text(project.summary);
+
+      if (project.description.length) {
+        this.subheading("Description");
+        for (const paragraph of project.description) {
+          this.text(paragraph);
+        }
+      }
+      if (project.scope.length) {
+        this.subheading("Perimetre");
+        for (const item of project.scope) {
+          this.bullet(item);
+        }
+      }
+
+      const noteParts = [
+        project.intentNote,
+        project.introLine1,
+        project.introLine2,
+      ].filter((value): value is string => Boolean(value));
+      if (noteParts.length) {
+        this.subheading(project.intentNoteTitle ?? "Note d'intention");
+        for (const paragraph of noteParts) {
+          this.text(paragraph);
+        }
+      }
+
+      const technicalRows: [string, string][] = [];
+      const addTechnical = (label: string, value: string | null) => {
+        if (value) technicalRows.push([label, value]);
+      };
+      addTechnical("Intitule", project.technicalSheetTitle);
+      addTechnical("Sous-titre", project.technicalSheetSubtitle);
+      addTechnical("Projet", project.technicalProject);
+      addTechnical("Reference planche", project.technicalPlateRef);
+      addTechnical("Echelle", project.technicalScale);
+      addTechnical("Discipline", project.technicalDiscipline);
+      addTechnical("Norme", project.technicalNorm);
+      addTechnical("Materiaux", project.technicalMaterials);
+      addTechnical("Etablissement", project.technicalEstablishment);
+      if (technicalRows.length) {
+        this.subheading("Fiche technique");
+        for (const [label, value] of technicalRows) {
+          this.twoColumn(label, value);
+        }
+      }
+      if (project.conformText) {
+        this.subheading("Conformite");
+        this.text(project.conformText);
+      }
+
+      const cover =
+        project.media.find((media) => media.id === project.coverMediaId) ??
+        project.media.find((media) => media.kind === "image" && Boolean(media.url));
+
+      if (cover?.url) {
+        this.subheading("Illustration");
+        await this.image(
+          await loadAsset(cover.url, cover.publicId),
+          360,
+          250,
+        );
+        if (cover.caption) {
+          this.text(cover.caption, { size: 9, color: SOFT });
+        }
+      }
+
+      for (const media of project.media) {
+        if (media.id === cover?.id) continue;
+
+        if (media.kind === "image" && media.url) {
+          this.subheading(`${media.code} - ${media.caption || "Image"}`);
+          await this.image(
+            await loadAsset(media.url, media.publicId),
+            320,
+            230,
+          );
+        } else if (media.kind === "pdf" || media.mimeType === "application/pdf") {
+          if (media.url) {
+            annexes.push({
+              label: `${project.plate} - ${media.code} - ${media.caption}`,
+              url: media.url,
+              publicId: media.publicId,
+            });
+          }
+          this.text(
+            `${media.code} : ${media.caption || "Document PDF"} (joint en annexe)`,
+            { size: 9, color: SOFT },
+          );
+        } else {
+          this.text(`${media.code} : ${media.caption || media.kind}`, {
+            size: 9,
+            color: SOFT,
+          });
+        }
+      }
+    }
+
+    this.section("04 - Parcours");
+    this.subheading("Formation");
+    for (const item of education) {
+      this.text(`${item.year} - ${item.degree}`, { size: 11, font: "bold" });
+      this.text(item.school);
+      if (item.detail) this.text(item.detail, { size: 9, color: SOFT });
+      this.spacer(4);
+    }
+    this.subheading("Experiences");
+    for (const item of experiences) {
+      this.text(`${item.company} - ${item.period}`, { size: 11, font: "bold" });
+      this.text(item.focus);
+      for (const mission of item.missions) {
+        this.bullet(mission);
+      }
+      this.spacer(4);
+    }
+    this.subheading("Formations complementaires");
+    for (const item of training) {
+      this.text(item.title, { size: 11, font: "bold" });
+      this.text(item.provider, { size: 9, color: SOFT });
+      this.text(item.detail);
+      this.spacer(4);
+    }
+
+    this.section("05 - Competences");
+    const groupedSkills = new Map<string, typeof skills>();
+    for (const skill of skills) {
+      const family = groupedSkills.get(skill.category) ?? [];
+      family.push(skill);
+      groupedSkills.set(skill.category, family);
+    }
+    for (const [category, family] of groupedSkills) {
+      this.subheading(category);
+      for (const skill of family) {
+        const startY = this.y;
+        this.text(skill.name, { size: 10, font: "bold", width: 130 });
+        const nameEnd = this.y;
+        this.y = startY;
+        this.text(`${skill.level} (${skill.ticks}/5)`, {
+          x: MARGIN + 140,
+          width: 170,
+          size: 9,
+          color: SOFT,
+        });
+        this.y = nameEnd;
+        this.ticks(skill.ticks);
+      }
+    }
+
+    this.section("06 - Vision et contact");
+    this.subheading("Vision");
+    for (const paragraph of profile.vision.split(/\n\s*\n/)) {
+      if (paragraph.trim()) this.text(paragraph);
+    }
+    this.spacer(6);
+    this.subheading("Coordonnees");
+    this.twoColumn("Email", profile.email);
+    this.twoColumn("Telephone", profile.phone);
+    this.twoColumn("Localisation", profile.location);
+    this.twoColumn("Etablissement", profile.school);
+    for (const [label, value] of [
+      ["LinkedIn", profile.linkedin],
+      ["GitHub", profile.github],
+      ["Facebook", profile.facebook],
+    ]) {
+      if (value) this.twoColumn(label, value);
+    }
+
+    if (profile.cvUrl) {
+      annexes.unshift({
+        label: `CV - ${profile.fullName}`,
+        url: profile.cvUrl,
+        publicId: profile.cvPublicId,
+      });
+    }
+
+    this.section("07 - Annexes");
+    if (!annexes.length) {
+      this.text("Aucun document joint.", { color: SOFT });
+    }
+    for (const [index, annex] of annexes.entries()) {
+      this.subheading(annex.label);
+      const asset = await loadAsset(annex.url, annex.publicId);
+
+      if (!asset || !isPdf(asset.bytes)) {
+        this.text("Document indisponible lors de la generation.", {
+          size: 9,
+          color: SOFT,
+        });
+      } else {
+        try {
+          const source = await PDFDocument.load(asset.bytes, {
+            ignoreEncryption: true,
+          });
+          const totalPages = source.getPageCount();
+          const indices = source
+            .getPageIndices()
+            .slice(0, MAX_ANNEX_PAGES);
+          const copied = await this.doc.copyPages(source, indices);
+          for (const page of copied) {
+            this.doc.addPage(page);
+          }
+          this.text(
+            indices.length < totalPages
+              ? `${indices.length} page(s) jointe(s) sur ${totalPages} (extrait limite).`
+              : `${totalPages} page(s) jointe(s).`,
+            { size: 9, color: SOFT },
+          );
+        } catch {
+          this.text("Document illisible lors de la generation.", {
+            size: 9,
+            color: SOFT,
+          });
+        }
+      }
+
+      if (index < annexes.length - 1) {
+        this.newPage();
+      }
+    }
+  }
+
+  private insertSummary() {
+    const page = this.doc.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+    this.createdPages.push(page);
+    let cursor = MARGIN;
+
+    page.drawText("SOMMAIRE", {
+      x: MARGIN,
+      y: PAGE_HEIGHT - cursor - 18,
+      size: 18,
+      font: this.bold,
+      color: ACCENT,
+    });
+    cursor += 32;
+    page.drawLine({
+      start: { x: MARGIN, y: PAGE_HEIGHT - cursor },
+      end: { x: PAGE_WIDTH - MARGIN, y: PAGE_HEIGHT - cursor },
+      thickness: 0.7,
+      color: ACCENT,
+    });
+    cursor += 22;
+
+    for (const section of this.sections) {
+      page.drawText(safeText(section.title), {
+        x: MARGIN,
+        y: PAGE_HEIGHT - cursor - 11,
+        size: 11,
+        font: this.regular,
+        color: INK,
+      });
+      const number = String(section.page + 2);
+      page.drawText(number, {
+        x: PAGE_WIDTH - MARGIN - this.bold.widthOfTextAtSize(number, 11),
+        y: PAGE_HEIGHT - cursor - 11,
+        size: 11,
+        font: this.bold,
+        color: INK,
+      });
+      cursor += 24;
+    }
+
+    this.doc.insertPage(1, page);
+  }
+
+  private addFooters() {
+    const pages = this.doc.getPages();
+
+    for (const page of this.createdPages) {
+      const index = pages.indexOf(page);
+      if (index <= 0) continue;
+
+      page.drawLine({
+        start: { x: MARGIN, y: 30 },
+        end: { x: PAGE_WIDTH - MARGIN, y: 30 },
+        thickness: 0.5,
+        color: RULE,
+      });
+      page.drawText("AZANAI - DOSSIER DE CANDIDATURE", {
+        x: MARGIN,
+        y: 16,
+        size: 7,
+        font: this.mono,
+        color: SOFT,
+      });
+      const number = String(index + 1);
+      page.drawText(number, {
+        x: PAGE_WIDTH - MARGIN - this.bold.widthOfTextAtSize(number, 8),
+        y: 16,
+        size: 8,
+        font: this.bold,
+        color: ACCENT,
+      });
+    }
+  }
+
+  async save(fullName: string) {
+    this.insertSummary();
+    this.addFooters();
+    this.doc.setTitle(`Dossier de candidature - ${safeText(fullName)}`);
+    this.doc.setAuthor(safeText(fullName));
+    this.doc.setSubject("Dossier de candidature - portfolio");
+    this.doc.setCreator("Azanai Portfolio Admin");
+    return this.doc.save({ useObjectStreams: true });
+  }
+}
+
+export async function buildPortfolioDocument(
+  data: PortfolioData,
+): Promise<Uint8Array> {
+  if (!data.profile) {
+    throw new Error("Le profil est requis pour générer le document.");
+  }
+
+  const builder = await DocumentBuilder.create();
+  await builder.build(data);
+  return builder.save(data.profile.fullName);
+}

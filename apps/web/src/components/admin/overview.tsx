@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { formatAdminDate } from "@/lib/admin-client";
 import { useAdminResource } from "@/lib/use-admin-resource";
+import { DocumentGenerator } from "./document-generator";
 import { AdminLoading, AdminNotice, AdminPageHeader } from "./page-header";
 
 type Message = {
@@ -77,6 +78,22 @@ export function AdminOverview() {
               <span className="admin-stat__label">Messages non lus</span>
             </div>
           </div>
+
+          <section className="admin-card" style={{ marginBottom: "1rem" }}>
+            <div className="admin-card__head">
+              <h2 className="admin-card__title">Dossier de candidature</h2>
+            </div>
+            <div className="admin-card__body">
+              <p className="admin-hint">
+                Génère un PDF avec tout le portfolio : profil, photos, projets,
+                parcours, compétences et documents joints. Les projets en
+                brouillon sont inclus.
+              </p>
+              <div style={{ marginTop: "1rem" }}>
+                <DocumentGenerator />
+              </div>
+            </div>
+          </section>
 
           <div className="admin-grid admin-grid--2">
             <section className="admin-card">

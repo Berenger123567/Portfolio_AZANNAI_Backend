@@ -1,8 +1,11 @@
 ﻿import { Router } from "express";
+import rateLimit from "express-rate-limit";
 import { prisma } from "../db";
 import { HttpError, asyncHandler } from "../errors";
 import { requireAdmin } from "../auth";
 import { deleteUpload, storeUpload, upload } from "../uploads";
+import { buildPortfolioDocument } from "../services/document";
+import { loadPortfolio, requireProfile } from "../services/portfolio-data";
 import {
   educationSchema,
   experienceSchema,
@@ -21,6 +24,15 @@ import {
 export const adminRouter = Router();
 
 adminRouter.use(requireAdmin);
+
+const documentLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 30,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { error: "Trop de générations. Réessayez plus tard." },
+});
+
 
 function paramId(value: string | string[] | undefined) {
   const id = Array.isArray(value) ? value[0] : value;
@@ -623,4 +635,23 @@ adminRouter.delete(
     res.json({ ok: true });
   }),
 );
+
+adminRouter.get(
+  "/document/pdf",
+  documentLimiter,
+  asyncHandler(async (_req, res) => {
+    const data = await loadPortfolio(true);
+    const profile = requireProfile(data.profile);
+    const pdf = await buildPortfolioDocument({ ...data, profile });
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      'attachment; filename="Dossier-Portfolio.pdf"',
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.end(Buffer.from(pdf));
+  }),
+);
+
 

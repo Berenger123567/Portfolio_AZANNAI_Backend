@@ -2,6 +2,7 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { prisma } from "../db";
 import { HttpError, asyncHandler } from "../errors";
+import { loadPortfolio, requireProfile } from "../services/portfolio-data";
 import { messageSchema } from "../validation";
 
 export const publicRouter = Router();
@@ -17,36 +18,10 @@ const messageLimiter = rateLimit({
 publicRouter.get(
   "/site",
   asyncHandler(async (_req, res) => {
-    const [profile, education, experiences, training, skills, projects] =
-      await Promise.all([
-        prisma.profile.findUnique({ where: { id: 1 } }),
-        prisma.education.findMany({
-          orderBy: [{ sortOrder: "asc" }, { year: "desc" }],
-        }),
-        prisma.experience.findMany({ orderBy: { sortOrder: "asc" } }),
-        prisma.training.findMany({ orderBy: { sortOrder: "asc" } }),
-        prisma.skill.findMany({ orderBy: { sortOrder: "asc" } }),
-        prisma.project.findMany({
-          where: { published: true },
-          orderBy: { sortOrder: "asc" },
-          include: {
-            media: { orderBy: { sortOrder: "asc" } },
-          },
-        }),
-      ]);
+    const data = await loadPortfolio();
+    const profile = requireProfile(data.profile);
 
-    if (!profile) {
-      throw new HttpError(503, "Le contenu du site n’est pas initialisé.");
-    }
-
-    res.json({
-      profile,
-      education,
-      experiences,
-      training,
-      skills,
-      projects,
-    });
+    res.json({ ...data, profile });
   }),
 );
 

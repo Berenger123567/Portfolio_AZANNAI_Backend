@@ -78,6 +78,54 @@ export async function adminRequest<T>(
   return data as T;
 }
 
+export async function adminDownload(path: string, filename: string) {
+  const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "";
+  const requestUrl = path.startsWith("http")
+    ? path
+    : apiBase
+      ? `${apiBase}${path}`
+      : path;
+
+  const response = await fetch(requestUrl, {
+    headers: { Accept: "application/pdf" },
+    credentials: "include",
+    cache: "no-store",
+  });
+
+  if (response.status === 401) {
+    if (
+      typeof window !== "undefined" &&
+      !window.location.pathname.startsWith("/admin/login")
+    ) {
+      window.location.assign(
+        new URL("/admin/login", window.location.origin).toString(),
+      );
+    }
+
+    throw new AdminApiError("Session expirée. Reconnectez-vous.", 401);
+  }
+
+  if (!response.ok) {
+    const data = (await response.json().catch(() => ({}))) as {
+      error?: string;
+    };
+    throw new AdminApiError(
+      data.error ?? "Une erreur est survenue. Réessayez.",
+      response.status,
+    );
+  }
+
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
 export function formatAdminDate(value: string) {
   return new Intl.DateTimeFormat("fr-FR", {
     dateStyle: "medium",
