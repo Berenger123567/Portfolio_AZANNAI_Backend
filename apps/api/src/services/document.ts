@@ -14,7 +14,6 @@ const PAGE_WIDTH = 595.28;
 const PAGE_HEIGHT = 841.89;
 const MARGIN = 48;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
-const MAX_ANNEX_PAGES = 40;
 
 const INK = rgb(0.09, 0.11, 0.14);
 const SOFT = rgb(0.36, 0.4, 0.45);
@@ -983,20 +982,15 @@ class DocumentBuilder {
           const source = await PDFDocument.load(asset.bytes, {
             ignoreEncryption: true,
           });
-          const totalPages = source.getPageCount();
-          const indices = source
-            .getPageIndices()
-            .slice(0, MAX_ANNEX_PAGES);
+          const indices = source.getPageIndices();
           const copied = await this.doc.copyPages(source, indices);
           for (const page of copied) {
             this.doc.addPage(page);
           }
-          this.text(
-            indices.length < totalPages
-              ? `${indices.length} page(s) jointe(s) sur ${totalPages} (extrait limite).`
-              : `${totalPages} page(s) jointe(s).`,
-            { size: 9, color: SOFT },
-          );
+          this.text(`${indices.length} page(s) jointe(s).`, {
+            size: 9,
+            color: SOFT,
+          });
         } catch {
           this.text("Document illisible lors de la generation.", {
             size: 9,
