@@ -121,6 +121,7 @@ class DocumentBuilder {
   private mono!: PDFFont;
   private sections: { title: string; page: number }[] = [];
   private createdPages: PDFPage[] = [];
+  private sectionIndex = 0;
 
   private constructor() {}
 
@@ -222,13 +223,32 @@ class DocumentBuilder {
     this.y += 14;
   }
 
-  section(title: string) {
-    this.newPage();
+  section(
+    title: string,
+    options: { newPage?: boolean; minHeight?: number } = {},
+  ) {
+    const { newPage = true, minHeight = 0 } = options;
+
+    if (newPage) {
+      this.newPage();
+    } else {
+      this.ensure(Math.max(72, minHeight));
+    }
+
     this.sections.push({ title, page: this.doc.getPageCount() - 1 });
     this.kicker("AZANAI - DOSSIER DE CANDIDATURE");
     this.text(title, { size: 19, font: "bold", gap: 1.2 });
     this.rule(ACCENT);
     this.spacer(4);
+  }
+
+  private numberedSection(
+    title: string,
+    options: { newPage?: boolean; minHeight?: number } = {},
+  ) {
+    this.sectionIndex += 1;
+    const number = String(this.sectionIndex).padStart(2, "0");
+    this.section(`${number} - ${title}`, options);
   }
 
   subheading(title: string) {
@@ -419,7 +439,7 @@ class DocumentBuilder {
     const raw = profile.fieldNotes;
 
     if (Array.isArray(raw)) {
-      return raw
+      const notes = raw
         .filter((item) => typeof item === "object" && item !== null)
         .map((item) => {
           const record = item as Record<string, unknown>;
@@ -432,6 +452,10 @@ class DocumentBuilder {
           };
         })
         .filter((note) => note.src) as FieldNote[];
+
+      if (notes.length) {
+        return notes;
+      }
     }
 
     const values = profile as unknown as Record<string, unknown>;
@@ -680,7 +704,7 @@ class DocumentBuilder {
 
     await this.cover(data);
 
-    this.section("01 - Profil et intention");
+    this.numberedSection("Profil et intention");
     this.subheading("Identite");
     this.twoColumn("Nom complet", profile.fullName);
     this.twoColumn("Role", profile.role);
@@ -696,29 +720,28 @@ class DocumentBuilder {
       }
     }
 
-    this.section("02 - Registre terrain");
-    if (profile.registerTitle) {
-      this.text(profile.registerTitle, { size: 12, font: "bold" });
-    }
-    if (profile.registerNote) {
-      this.text(profile.registerNote, { size: 9, color: SOFT });
-    }
-    this.spacer(4);
     const notes = this.fieldNotes(profile);
-    if (!notes.length) {
-      this.text("Aucune photo de terrain enregistree.", { color: SOFT });
-    }
-    for (const note of notes) {
-      this.subheading(
-        note.index ? `${note.index} - ${note.alt || "Photo de terrain"}` : note.alt || "Photo de terrain",
-      );
-      await this.image(await loadAsset(note.src, null), 300, 210);
-      if (note.meta) this.text(note.meta, { size: 9, color: SOFT });
-      if (note.caption) this.text(note.caption, { size: 10 });
+    if (notes.length) {
+      this.numberedSection("Registre terrain");
+      if (profile.registerTitle) {
+        this.text(profile.registerTitle, { size: 12, font: "bold" });
+      }
+      if (profile.registerNote) {
+        this.text(profile.registerNote, { size: 9, color: SOFT });
+      }
       this.spacer(4);
+      for (const note of notes) {
+        this.subheading(
+          note.index ? `${note.index} - ${note.alt || "Photo de terrain"}` : note.alt || "Photo de terrain",
+        );
+        await this.image(await loadAsset(note.src, null), 300, 210);
+        if (note.meta) this.text(note.meta, { size: 9, color: SOFT });
+        if (note.caption) this.text(note.caption, { size: 10 });
+        this.spacer(4);
+      }
     }
 
-    this.section("03 - Projets et planches");
+    this.numberedSection("Projets et planches");
     if (profile.projectsTitle) {
       this.text(profile.projectsTitle, { size: 12, font: "bold" });
     }
@@ -729,8 +752,11 @@ class DocumentBuilder {
       this.text("Aucun projet enregistre.", { color: SOFT });
     }
 
-    for (const project of projects) {
-      this.section(`${project.plate} - ${project.title}`);
+    for (const [index, project] of projects.entries()) {
+      this.section(`${project.plate} - ${project.title}`, {
+        newPage: index > 0,
+        minHeight: 170,
+      });
       this.twoColumn("Categorie", project.category);
       this.twoColumn("Periode", project.period);
       this.twoColumn("Role", project.role);
@@ -835,7 +861,7 @@ class DocumentBuilder {
       }
     }
 
-    this.section("04 - Parcours");
+    this.numberedSection("Parcours");
     this.subheading("Formation");
     for (const item of education) {
       this.text(`${item.year} - ${item.degree}`, { size: 11, font: "bold" });
@@ -860,7 +886,7 @@ class DocumentBuilder {
       this.spacer(4);
     }
 
-    this.section("05 - Competences");
+    this.numberedSection("Competences");
     const groupedSkills = new Map<string, Skill[]>();
     for (const skill of skills) {
       const family = groupedSkills.get(skill.category) ?? [];
@@ -937,7 +963,7 @@ class DocumentBuilder {
       });
     }
 
-    this.section("06 - Vision et contact");
+    this.numberedSection("Vision et contact");
     this.subheading("Vision");
     for (const paragraph of profile.vision.split(/\n\s*\n/)) {
       if (paragraph.trim()) this.text(paragraph);
@@ -964,7 +990,7 @@ class DocumentBuilder {
       });
     }
 
-    this.section("07 - Annexes");
+    this.numberedSection("Annexes");
     if (!annexes.length) {
       this.text("Aucun document joint.", { color: SOFT });
     }
