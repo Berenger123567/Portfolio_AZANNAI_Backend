@@ -31,6 +31,7 @@ type FieldNote = {
   caption: string;
 };
 type Annex = { label: string; url: string; publicId: string | null };
+type Skill = PortfolioData["skills"][number];
 
 function asText(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -262,23 +263,82 @@ class DocumentBuilder {
     this.text(`- ${value}`, { x: MARGIN + 8, width: CONTENT_WIDTH - 8 });
   }
 
-  ticks(count: number) {
-    const value = Math.max(0, Math.min(5, count));
-    this.ensure(16);
-    const baseY = PAGE_HEIGHT - this.y - 9;
+  drawWrapped(
+    value: string,
+    x: number,
+    topY: number,
+    width: number,
+    size: number,
+    fontKey: FontKey = "regular",
+    color: Color = INK,
+    lineGap = 1.4,
+  ) {
+    let cursor = topY;
+    const font = this.font(fontKey);
 
-    for (let index = 0; index < 5; index += 1) {
-      this.page.drawRectangle({
-        x: MARGIN + 140 + index * 13,
-        y: baseY,
-        width: 8,
-        height: 8,
-        color: index < value ? ACCENT : undefined,
-        borderColor: ACCENT,
-        borderWidth: 0.7,
+    for (const line of wrapText(safeText(value), font, size, width)) {
+      if (!line) {
+        cursor += size * 0.7;
+        continue;
+      }
+      this.page.drawText(line, {
+        x,
+        y: PAGE_HEIGHT - cursor - size,
+        size,
+        font,
+        color,
       });
+      cursor += size * lineGap;
     }
-    this.y += 16;
+
+    return cursor;
+  }
+
+  shortRule(x: number, topY: number, width: number, color: Color = HIGHLIGHT) {
+    this.page.drawLine({
+      start: { x, y: PAGE_HEIGHT - topY },
+      end: { x: x + width, y: PAGE_HEIGHT - topY },
+      thickness: 2,
+      color,
+    });
+  }
+
+  columnRow(
+    label: string,
+    value: string,
+    x: number,
+    labelWidth: number,
+    valueWidth: number,
+    topY: number,
+  ) {
+    const labelFont = this.font("mono");
+    const valueFont = this.font("regular");
+    const labelLines = wrapText(safeText(label), labelFont, 8, labelWidth);
+    const valueLines = wrapText(safeText(value), valueFont, 10, valueWidth);
+
+    labelLines.forEach((line, index) => {
+      if (!line) return;
+      this.page.drawText(line, {
+        x,
+        y: PAGE_HEIGHT - topY - index * 11 - 8,
+        size: 8,
+        font: labelFont,
+        color: SOFT,
+      });
+    });
+
+    valueLines.forEach((line, index) => {
+      if (!line) return;
+      this.page.drawText(line, {
+        x: x + labelWidth + 10,
+        y: PAGE_HEIGHT - topY - index * 14 - 10,
+        size: 10,
+        font: valueFont,
+        color: INK,
+      });
+    });
+
+    return topY + Math.max(labelLines.length * 11, valueLines.length * 14) + 6;
   }
 
   async image(asset: Asset | null, maxWidth: number, maxHeight: number) {
@@ -312,6 +372,50 @@ class DocumentBuilder {
     return true;
   }
 
+  async imageAt(
+    asset: Asset | null,
+    x: number,
+    topY: number,
+    maxWidth: number,
+    maxHeight: number,
+  ) {
+    if (!asset) return 0;
+
+    const prepared = await prepareImage(asset);
+    if (!prepared) return 0;
+
+    let embedded;
+    try {
+      embedded =
+        prepared.format === "jpg"
+          ? await this.doc.embedJpg(prepared.bytes)
+          : await this.doc.embedPng(prepared.bytes);
+    } catch {
+      return 0;
+    }
+
+    const scale = Math.min(maxWidth / embedded.width, maxHeight / embedded.height);
+    const width = embedded.width * scale;
+    const height = embedded.height * scale;
+
+    this.page.drawRectangle({
+      x: x - 5,
+      y: PAGE_HEIGHT - topY - height - 5,
+      width: width + 10,
+      height: height + 10,
+      borderColor: RULE,
+      borderWidth: 0.7,
+    });
+    this.page.drawImage(embedded, {
+      x,
+      y: PAGE_HEIGHT - topY - height,
+      width,
+      height,
+    });
+
+    return height;
+  }
+
   private fieldNotes(profile: NonNullable<PortfolioData["profile"]>) {
     const raw = profile.fieldNotes;
 
@@ -343,6 +447,230 @@ class DocumentBuilder {
       .filter((note) => note.src) as FieldNote[];
   }
 
+  private async cover(data: PortfolioData) {
+    const profile = data.profile;
+    if (!profile) return;
+
+    const leftX = MARGIN;
+    const leftWidth = 300;
+    const rightX = MARGIN + 320;
+    const rightWidth = CONTENT_WIDTH - 320;
+
+    this.page.drawText("DOSSIER DE CANDIDATURE - PL-2026", {
+      x: leftX,
+      y: PAGE_HEIGHT - MARGIN - 8,
+      size: 8,
+      font: this.mono,
+      color: ACCENT,
+    });
+    this.shortRule(leftX, MARGIN + 18, CONTENT_WIDTH, HIGHLIGHT);
+
+    let cursor = this.drawWrapped(
+      profile.lastName.toUpperCase(),
+      leftX,
+      108,
+      leftWidth,
+      32,
+      "bold",
+      INK,
+      1.05,
+    );
+    cursor = this.drawWrapped(
+      profile.firstName,
+      leftX,
+      cursor + 2,
+      leftWidth,
+      22,
+      "bold",
+      INK,
+      1.15,
+    );
+    this.shortRule(leftX, cursor + 4, 72, HIGHLIGHT);
+    cursor = this.drawWrapped(
+      profile.role,
+      leftX,
+      cursor + 20,
+      leftWidth,
+      13,
+      "bold",
+      ACCENT,
+      1.25,
+    );
+
+    const lead = [profile.heroCopy, profile.statement, profile.objective].find(
+      (value) => asText(value),
+    );
+    if (lead) {
+      cursor = this.drawWrapped(
+        lead,
+        leftX,
+        cursor + 12,
+        leftWidth,
+        10.5,
+        "regular",
+        INK,
+        1.5,
+      );
+    }
+
+    cursor = this.drawWrapped(
+      "IDENTITE",
+      leftX,
+      cursor + 12,
+      leftWidth,
+      8,
+      "mono",
+      SOFT,
+      1.2,
+    );
+    cursor += 6;
+    const rowLabelWidth = 92;
+    const rowValueWidth = leftWidth - rowLabelWidth - 10;
+    cursor = this.columnRow(
+      "Localisation",
+      profile.location,
+      leftX,
+      rowLabelWidth,
+      rowValueWidth,
+      cursor,
+    );
+    cursor = this.columnRow(
+      "Formation",
+      `${profile.degree} - ${profile.school}`,
+      leftX,
+      rowLabelWidth,
+      rowValueWidth,
+      cursor,
+    );
+    cursor = this.columnRow(
+      "Email",
+      profile.email,
+      leftX,
+      rowLabelWidth,
+      rowValueWidth,
+      cursor,
+    );
+    cursor = this.columnRow(
+      "Telephone",
+      profile.phone,
+      leftX,
+      rowLabelWidth,
+      rowValueWidth,
+      cursor,
+    );
+
+    this.page.drawLine({
+      start: { x: rightX - 16, y: PAGE_HEIGHT - 108 },
+      end: { x: rightX - 16, y: PAGE_HEIGHT - 620 },
+      thickness: 0.6,
+      color: RULE,
+    });
+
+    const portraitTop = 108;
+    const portrait =
+      (await loadAsset(profile.avatarUrl, profile.avatarPublicId)) ??
+      (await loadAsset(profile.heroImageSrc, null));
+    let portraitHeight = await this.imageAt(
+      portrait,
+      rightX,
+      portraitTop,
+      rightWidth,
+      300,
+    );
+
+    if (!portraitHeight) {
+      portraitHeight = 230;
+      this.page.drawRectangle({
+        x: rightX,
+        y: PAGE_HEIGHT - portraitTop - portraitHeight,
+        width: rightWidth,
+        height: portraitHeight,
+        color: RULE,
+      });
+      const initials = safeText(
+        `${profile.lastName[0] ?? ""}${profile.firstName[0] ?? ""}`.toUpperCase(),
+      );
+      this.page.drawText(initials, {
+        x: rightX + (rightWidth - this.bold.widthOfTextAtSize(initials, 42)) / 2,
+        y: PAGE_HEIGHT - portraitTop - portraitHeight / 2 - 21,
+        size: 42,
+        font: this.bold,
+        color: ACCENT,
+      });
+    }
+
+    this.drawWrapped(
+      asText(profile.heroImageAlt) ||
+        asText(profile.heroIndex) ||
+        "Portrait du candidat",
+      rightX,
+      portraitTop + portraitHeight + 14,
+      rightWidth,
+      8,
+      "mono",
+      SOFT,
+      1.2,
+    );
+
+    const bandTop = 660;
+    this.page.drawLine({
+      start: { x: leftX, y: PAGE_HEIGHT - bandTop },
+      end: { x: leftX + CONTENT_WIDTH, y: PAGE_HEIGHT - bandTop },
+      thickness: 0.7,
+      color: RULE,
+    });
+
+    const metrics: [string, string][] = [
+      ["Projets", String(data.projects.length)],
+      ["Competences", String(data.skills.length)],
+      [
+        "Domaines",
+        String(new Set(data.skills.map((skill) => skill.category)).size),
+      ],
+      ["Formations", String(data.education.length)],
+    ];
+    const metricWidth = CONTENT_WIDTH / metrics.length;
+
+    metrics.forEach(([label, value], index) => {
+      const x = leftX + index * metricWidth;
+      this.page.drawText(safeText(label.toUpperCase()), {
+        x,
+        y: PAGE_HEIGHT - bandTop - 18,
+        size: 7,
+        font: this.mono,
+        color: SOFT,
+      });
+      this.page.drawText(safeText(value), {
+        x,
+        y: PAGE_HEIGHT - bandTop - 48,
+        size: 22,
+        font: this.bold,
+        color: ACCENT,
+      });
+      if (index < metrics.length - 1) {
+        this.page.drawLine({
+          start: { x: x + metricWidth - 14, y: PAGE_HEIGHT - bandTop - 8 },
+          end: { x: x + metricWidth - 14, y: PAGE_HEIGHT - bandTop - 50 },
+          thickness: 0.6,
+          color: RULE,
+        });
+      }
+    });
+
+    this.page.drawText(
+      safeText(
+        `Document genere le ${new Intl.DateTimeFormat("fr-FR", { dateStyle: "long" }).format(new Date())}`,
+      ),
+      {
+        x: leftX,
+        y: PAGE_HEIGHT - 782,
+        size: 8,
+        font: this.mono,
+        color: SOFT,
+      },
+    );
+  }
+
   async build(data: PortfolioData) {
     const { profile, education, experiences, training, skills, projects } = data;
     if (!profile) {
@@ -351,39 +679,7 @@ class DocumentBuilder {
 
     const annexes: Annex[] = [];
 
-    this.kicker("DOSSIER DE CANDIDATURE - PL-2026");
-    this.spacer(18);
-    this.text(profile.lastName.toUpperCase(), {
-      size: 34,
-      font: "bold",
-      gap: 1.05,
-    });
-    this.text(profile.firstName, { size: 24, gap: 1.2 });
-    this.spacer(6);
-    this.rule(HIGHLIGHT);
-    this.text(profile.role, { size: 14, font: "bold", color: ACCENT });
-    this.spacer(10);
-    this.twoColumn("Candidat", profile.fullName);
-    this.twoColumn("Localisation", profile.location);
-    this.twoColumn("Formation", `${profile.degree} - ${profile.school}`);
-    this.twoColumn("Contact", `${profile.email} - ${profile.phone}`);
-    this.spacer(8);
-    this.subheading("Objectif");
-    this.text(profile.objective, { size: 10 });
-
-    const portrait =
-      (await loadAsset(profile.avatarUrl, profile.avatarPublicId)) ??
-      (await loadAsset(profile.heroImageSrc, null));
-    if (portrait) {
-      this.spacer(8);
-      await this.image(portrait, 230, 190);
-    }
-
-    this.spacer(8);
-    this.text(
-      `Document généré le ${new Intl.DateTimeFormat("fr-FR", { dateStyle: "long" }).format(new Date())}`,
-      { size: 8, font: "mono", color: SOFT },
-    );
+    await this.cover(data);
 
     this.section("01 - Profil et intention");
     this.subheading("Identite");
@@ -566,28 +862,80 @@ class DocumentBuilder {
     }
 
     this.section("05 - Competences");
-    const groupedSkills = new Map<string, typeof skills>();
+    const groupedSkills = new Map<string, Skill[]>();
     for (const skill of skills) {
       const family = groupedSkills.get(skill.category) ?? [];
       family.push(skill);
       groupedSkills.set(skill.category, family);
     }
-    for (const [category, family] of groupedSkills) {
-      this.subheading(category);
-      for (const skill of family) {
-        const startY = this.y;
-        this.text(skill.name, { size: 10, font: "bold", width: 130 });
-        const nameEnd = this.y;
-        this.y = startY;
-        this.text(`${skill.level} (${skill.ticks}/5)`, {
-          x: MARGIN + 140,
-          width: 170,
-          size: 9,
-          color: SOFT,
-        });
-        this.y = nameEnd;
-        this.ticks(skill.ticks);
+
+    const categories = Array.from(groupedSkills.entries());
+    if (!categories.length) {
+      this.text("Aucune competence enregistree.", { color: SOFT });
+    } else {
+      const columns: [string, Skill[]][][] = [[], []];
+      const weights = [0, 0];
+      for (const category of categories) {
+        const target = weights[0] <= weights[1] ? 0 : 1;
+        columns[target].push(category);
+        weights[target] += category[1].length + 1;
       }
+
+      const gap = 28;
+      const columnWidth = (CONTENT_WIDTH - gap) / 2;
+      const columnX = [MARGIN, MARGIN + columnWidth + gap];
+
+      columns.forEach((column, columnIndex) => {
+        let topY = 110;
+        const x = columnX[columnIndex];
+
+        for (const [category, family] of column) {
+          if (topY > PAGE_HEIGHT - MARGIN - 80) {
+            this.newPage();
+            topY = 110;
+          }
+
+          topY = this.drawWrapped(
+            category,
+            x,
+            topY,
+            columnWidth,
+            12,
+            "bold",
+            ACCENT,
+            1.2,
+          );
+          topY += 10;
+
+          for (const skill of family) {
+            if (topY > PAGE_HEIGHT - MARGIN - 60) {
+              this.newPage();
+              topY = 110;
+            }
+
+            topY = this.drawWrapped(
+              skill.name,
+              x,
+              topY,
+              columnWidth,
+              11,
+              "bold",
+              INK,
+              1.25,
+            );
+            topY += 6;
+            this.page.drawLine({
+              start: { x, y: PAGE_HEIGHT - topY },
+              end: { x: x + columnWidth, y: PAGE_HEIGHT - topY },
+              thickness: 0.5,
+              color: RULE,
+            });
+            topY += 18;
+          }
+
+          topY += 14;
+        }
+      });
     }
 
     this.section("06 - Vision et contact");
