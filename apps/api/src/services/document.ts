@@ -1032,7 +1032,7 @@ class DocumentBuilder {
   }
 
   private insertSummary() {
-    const page = this.doc.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+    const page = this.doc.insertPage(1, [PAGE_WIDTH, PAGE_HEIGHT]);
     this.createdPages.push(page);
     let cursor = MARGIN;
 
@@ -1070,8 +1070,6 @@ class DocumentBuilder {
       });
       cursor += 24;
     }
-
-    this.doc.insertPage(1, page);
   }
 
   private addFooters() {
