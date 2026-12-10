@@ -1,5 +1,10 @@
 import {
+  concatTransformationMatrix,
+  degrees,
+  PDFContentStream,
   PDFDocument,
+  popGraphicsState,
+  pushGraphicsState,
   type Color,
   type PDFFont,
   type PDFPage,
@@ -14,6 +19,9 @@ const PAGE_WIDTH = 595.28;
 const PAGE_HEIGHT = 841.89;
 const MARGIN = 48;
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
+const ANNEX_MARGIN_X = 36;
+const ANNEX_MARGIN_TOP = 40;
+const ANNEX_MARGIN_BOTTOM = 46;
 
 const INK = rgb(0.09, 0.11, 0.14);
 const SOFT = rgb(0.36, 0.4, 0.45);
@@ -236,7 +244,7 @@ class DocumentBuilder {
     }
 
     this.sections.push({ title, page: this.doc.getPageCount() - 1 });
-    this.kicker("AZANAI - DOSSIER DE CANDIDATURE");
+    this.kicker("AZANNAÏ - DOSSIER DE CANDIDATURE");
     this.text(title, { size: 19, font: "bold", gap: 1.2 });
     this.rule(ACCENT);
     this.spacer(4);
@@ -468,6 +476,82 @@ class DocumentBuilder {
         caption: asText(values[`fieldNote${number}Caption`]),
       }))
       .filter((note) => note.src) as FieldNote[];
+  }
+
+  private async fieldNoteGallery(notes: FieldNote[]) {
+    const assets = await Promise.all(
+      notes.map((note) => loadAsset(note.src, null)),
+    );
+    const gap = 16;
+    const columns = 2;
+    const columnWidth = (CONTENT_WIDTH - gap) / 2;
+    const imageHeight = 150;
+    const captionGap = 8;
+    const rowGap = 16;
+
+    for (let start = 0; start < notes.length; start += columns) {
+      const row = notes.slice(start, start + columns);
+      let captionHeight = 0;
+      const captions = row.map((note) => {
+        const label = [note.index, note.meta].filter(Boolean).join(" - ");
+        const body = note.caption || note.alt;
+        const height =
+          (label
+            ? wrapText(safeText(label), this.mono, 8, columnWidth).length * 10
+            : 0) +
+          (body
+            ? 2 +
+              wrapText(safeText(body), this.regular, 9, columnWidth).length * 12
+            : 0);
+        captionHeight = Math.max(captionHeight, height);
+        return { label, body };
+      });
+
+      const rowHeight = imageHeight + captionGap + captionHeight + rowGap;
+      this.ensure(rowHeight);
+      const rowTop = this.y;
+
+      for (let column = 0; column < row.length; column++) {
+        const note = row[column];
+        const x = MARGIN + column * (columnWidth + gap);
+        await this.imageAt(
+          assets[start + column],
+          x,
+          rowTop,
+          columnWidth,
+          imageHeight,
+        );
+
+        let cursor = rowTop + imageHeight + captionGap;
+        const caption = captions[column];
+        if (caption.label) {
+          cursor = this.drawWrapped(
+            caption.label,
+            x,
+            cursor,
+            columnWidth,
+            8,
+            "mono",
+            SOFT,
+            1.25,
+          );
+        }
+        if (caption.body) {
+          cursor = this.drawWrapped(
+            caption.body,
+            x,
+            cursor + 2,
+            columnWidth,
+            9,
+            "regular",
+            INK,
+            1.35,
+          );
+        }
+      }
+
+      this.y = rowTop + rowHeight;
+    }
   }
 
   private async cover(data: PortfolioData) {
@@ -730,15 +814,7 @@ class DocumentBuilder {
         this.text(profile.registerNote, { size: 9, color: SOFT });
       }
       this.spacer(4);
-      for (const note of notes) {
-        this.subheading(
-          note.index ? `${note.index} - ${note.alt || "Photo de terrain"}` : note.alt || "Photo de terrain",
-        );
-        await this.image(await loadAsset(note.src, null), 300, 210);
-        if (note.meta) this.text(note.meta, { size: 9, color: SOFT });
-        if (note.caption) this.text(note.caption, { size: 10 });
-        this.spacer(4);
-      }
+      await this.fieldNoteGallery(notes);
     }
 
     this.numberedSection("Projets et planches");
@@ -1008,12 +1084,9 @@ class DocumentBuilder {
           const source = await PDFDocument.load(asset.bytes, {
             ignoreEncryption: true,
           });
-          const indices = source.getPageIndices();
-          const copied = await this.doc.copyPages(source, indices);
-          for (const page of copied) {
-            this.doc.addPage(page);
-          }
-          this.text(`${indices.length} page(s) jointe(s).`, {
+          const pageCount = source.getPageCount();
+          await this.appendAnnexPages(source);
+          this.text(`${pageCount} page(s) jointe(s).`, {
             size: 9,
             color: SOFT,
           });
@@ -1028,6 +1101,92 @@ class DocumentBuilder {
       if (index < annexes.length - 1) {
         this.newPage();
       }
+    }
+  }
+
+  private wrapPageContent(
+    page: PDFPage,
+    matrix: [number, number, number, number, number, number],
+  ) {
+    page.node.normalize();
+    const start = PDFContentStream.of(this.doc.context.obj({}), [
+      pushGraphicsState(),
+      concatTransformationMatrix(...matrix),
+    ]);
+    const end = PDFContentStream.of(this.doc.context.obj({}), [
+      popGraphicsState(),
+    ]);
+    page.node.wrapContentStreams(
+      this.doc.context.register(start),
+      this.doc.context.register(end),
+    );
+  }
+
+  private async appendAnnexPages(source: PDFDocument) {
+    const boxX = ANNEX_MARGIN_X;
+    const boxY = ANNEX_MARGIN_BOTTOM;
+    const boxWidth = PAGE_WIDTH - ANNEX_MARGIN_X * 2;
+    const boxHeight = PAGE_HEIGHT - ANNEX_MARGIN_TOP - ANNEX_MARGIN_BOTTOM;
+    const copied = await this.doc.copyPages(source, source.getPageIndices());
+
+    for (const page of copied) {
+      const mediaBox = page.getMediaBox();
+      if (!mediaBox.width || !mediaBox.height) continue;
+
+      const sourceRotation =
+        ((page.getRotation().angle % 360) + 360) % 360;
+      const displayedWidth =
+        sourceRotation % 180 === 0 ? mediaBox.width : mediaBox.height;
+      const displayedHeight =
+        sourceRotation % 180 === 0 ? mediaBox.height : mediaBox.width;
+      const extraRotation = displayedWidth > displayedHeight ? 90 : 0;
+      const rotation = (sourceRotation + extraRotation) % 360;
+      const rotated = rotation % 180 === 90;
+      const finalWidth = rotated ? mediaBox.height : mediaBox.width;
+      const finalHeight = rotated ? mediaBox.width : mediaBox.height;
+      const scale = Math.min(boxWidth / finalWidth, boxHeight / finalHeight);
+      const outWidth = finalWidth * scale;
+      const outHeight = finalHeight * scale;
+      const bboxX = boxX + (boxWidth - outWidth) / 2;
+      const bboxY = boxY + (boxHeight - outHeight) / 2;
+
+      let a = scale;
+      let b = 0;
+      let c = 0;
+      let d = scale;
+      let tx = bboxX;
+      let ty = bboxY;
+
+      if (rotation === 90) {
+        a = 0;
+        b = scale;
+        c = -scale;
+        d = 0;
+        tx = bboxX + outWidth;
+      } else if (rotation === 180) {
+        a = -scale;
+        b = 0;
+        c = 0;
+        d = -scale;
+        tx = bboxX + outWidth;
+        ty = bboxY + outHeight;
+      } else if (rotation === 270) {
+        a = 0;
+        b = -scale;
+        c = scale;
+        d = 0;
+        ty = bboxY + outHeight;
+      }
+
+      const e = tx - (a * mediaBox.x + c * mediaBox.y);
+      const f = ty - (b * mediaBox.x + d * mediaBox.y);
+
+      page.setMediaBox(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+      page.setCropBox(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+      page.setRotation(degrees(0));
+      this.wrapPageContent(page, [a, b, c, d, e, f]);
+      this.doc.addPage(page);
+      this.createdPages.push(page);
     }
   }
 
@@ -1085,7 +1244,7 @@ class DocumentBuilder {
         thickness: 0.5,
         color: RULE,
       });
-      page.drawText("AZANAI - DOSSIER DE CANDIDATURE", {
+      page.drawText("AZANNAÏ - DOSSIER DE CANDIDATURE", {
         x: MARGIN,
         y: 16,
         size: 7,
