@@ -38,6 +38,7 @@ type FieldNote = {
   caption: string;
 };
 type Annex = { label: string; url: string; publicId: string | null };
+type AnnexHeader = { label: string; pageCount: number };
 type Skill = PortfolioData["skills"][number];
 
 function asText(value: unknown): string {
@@ -368,11 +369,22 @@ class DocumentBuilder {
     return topY + Math.max(labelLines.length * 11, valueLines.length * 14) + 6;
   }
 
-  async image(asset: Asset | null, maxWidth: number, maxHeight: number) {
-    if (!asset) return false;
+  async image(
+    asset: Asset | null,
+    maxWidth: number,
+    maxHeight: number,
+    options: { heading?: string; minHeight?: number } = {},
+  ) {
+    if (!asset) {
+      if (options.heading) this.subheading(options.heading);
+      return false;
+    }
 
     const prepared = await prepareImage(asset);
-    if (!prepared) return false;
+    if (!prepared) {
+      if (options.heading) this.subheading(options.heading);
+      return false;
+    }
 
     let image;
     try {
@@ -381,14 +393,36 @@ class DocumentBuilder {
           ? await this.doc.embedJpg(prepared.bytes)
           : await this.doc.embedPng(prepared.bytes);
     } catch {
+      if (options.heading) this.subheading(options.heading);
       return false;
     }
 
-    const scale = Math.min(maxWidth / image.width, maxHeight / image.height);
+    const headingLines = options.heading
+      ? wrapText(safeText(options.heading.toUpperCase()), this.bold, 10, CONTENT_WIDTH)
+      : [];
+    const headingHeight = options.heading ? 6 + headingLines.length * 14.5 : 0;
+    let availableHeight = maxHeight;
+
+    if (options.heading) {
+      const remaining =
+        PAGE_HEIGHT - MARGIN - (this.y + headingHeight) - 12;
+      if (remaining < (options.minHeight ?? 140)) {
+        this.newPage();
+      } else {
+        availableHeight = Math.min(maxHeight, remaining);
+      }
+    }
+
+    const scale = Math.min(maxWidth / image.width, availableHeight / image.height);
     const width = image.width * scale;
     const height = image.height * scale;
 
-    this.ensure(height + 12);
+    if (options.heading) {
+      this.subheading(options.heading);
+    } else {
+      this.ensure(height + 12);
+    }
+
     this.page.drawImage(image, {
       x: MARGIN,
       y: PAGE_HEIGHT - this.y - height,
@@ -895,11 +929,11 @@ class DocumentBuilder {
         project.media.find((media) => media.kind === "image" && Boolean(media.url));
 
       if (cover?.url) {
-        this.subheading("Illustration");
         await this.image(
           await loadAsset(cover.url, cover.publicId),
           360,
           250,
+          { heading: "Illustration" },
         );
         if (cover.caption) {
           this.text(cover.caption, { size: 9, color: SOFT });
@@ -910,11 +944,11 @@ class DocumentBuilder {
         if (media.id === cover?.id) continue;
 
         if (media.kind === "image" && media.url) {
-          this.subheading(`${media.code} - ${media.caption || "Image"}`);
           await this.image(
             await loadAsset(media.url, media.publicId),
             320,
             230,
+            { heading: `${media.code} - ${media.caption || "Image"}` },
           );
         } else if (media.kind === "pdf" || media.mimeType === "application/pdf") {
           if (media.url) {
@@ -1070,36 +1104,34 @@ class DocumentBuilder {
     if (!annexes.length) {
       this.text("Aucun document joint.", { color: SOFT });
     }
-    for (const [index, annex] of annexes.entries()) {
-      this.subheading(annex.label);
+    for (const annex of annexes) {
       const asset = await loadAsset(annex.url, annex.publicId);
 
       if (!asset || !isPdf(asset.bytes)) {
+        this.newPage();
+        this.subheading(annex.label);
         this.text("Document indisponible lors de la generation.", {
           size: 9,
           color: SOFT,
         });
-      } else {
-        try {
-          const source = await PDFDocument.load(asset.bytes, {
-            ignoreEncryption: true,
-          });
-          const pageCount = source.getPageCount();
-          await this.appendAnnexPages(source);
-          this.text(`${pageCount} page(s) jointe(s).`, {
-            size: 9,
-            color: SOFT,
-          });
-        } catch {
-          this.text("Document illisible lors de la generation.", {
-            size: 9,
-            color: SOFT,
-          });
-        }
+        continue;
       }
 
-      if (index < annexes.length - 1) {
+      try {
+        const source = await PDFDocument.load(asset.bytes, {
+          ignoreEncryption: true,
+        });
+        await this.appendAnnexPages(source, {
+          label: annex.label,
+          pageCount: source.getPageCount(),
+        });
+      } catch {
         this.newPage();
+        this.subheading(annex.label);
+        this.text("Document illisible lors de la generation.", {
+          size: 9,
+          color: SOFT,
+        });
       }
     }
   }
@@ -1122,17 +1154,26 @@ class DocumentBuilder {
     );
   }
 
-  private async appendAnnexPages(source: PDFDocument) {
+  private async appendAnnexPages(source: PDFDocument, header?: AnnexHeader) {
     const boxX = ANNEX_MARGIN_X;
     const boxY = ANNEX_MARGIN_BOTTOM;
     const boxWidth = PAGE_WIDTH - ANNEX_MARGIN_X * 2;
-    const boxHeight = PAGE_HEIGHT - ANNEX_MARGIN_TOP - ANNEX_MARGIN_BOTTOM;
+    const headerLineHeight = 12;
+    const headerLines = header
+      ? wrapText(safeText(header.label.toUpperCase()), this.bold, 9, boxWidth)
+      : [];
+    const headerHeight = header
+      ? 8 + headerLines.length * headerLineHeight + 12
+      : 0;
     const copied = await this.doc.copyPages(source, source.getPageIndices());
 
-    for (const page of copied) {
+    for (const [index, page] of copied.entries()) {
       const mediaBox = page.getMediaBox();
       if (!mediaBox.width || !mediaBox.height) continue;
 
+      const contentTop =
+        index === 0 && header ? ANNEX_MARGIN_TOP + headerHeight : ANNEX_MARGIN_TOP;
+      const boxHeight = PAGE_HEIGHT - contentTop - ANNEX_MARGIN_BOTTOM;
       const sourceRotation =
         ((page.getRotation().angle % 360) + 360) % 360;
       const displayedWidth =
@@ -1187,6 +1228,34 @@ class DocumentBuilder {
       this.wrapPageContent(page, [a, b, c, d, e, f]);
       this.doc.addPage(page);
       this.createdPages.push(page);
+
+      if (index === 0 && header) {
+        headerLines.forEach((line, lineIndex) => {
+          page.drawText(line, {
+            x: boxX,
+            y:
+              PAGE_HEIGHT -
+              ANNEX_MARGIN_TOP -
+              9 -
+              lineIndex * headerLineHeight,
+            size: 9,
+            font: this.bold,
+            color: ACCENT,
+          });
+        });
+        page.drawText(`${header.pageCount} page(s)`, {
+          x: boxX,
+          y:
+            PAGE_HEIGHT -
+            ANNEX_MARGIN_TOP -
+            9 -
+            headerLines.length * headerLineHeight -
+            4,
+          size: 8,
+          font: this.mono,
+          color: SOFT,
+        });
+      }
     }
   }
 
@@ -1211,13 +1280,20 @@ class DocumentBuilder {
     });
     cursor += 22;
 
+    const numberColumnWidth = 38;
+    const titleWidth = CONTENT_WIDTH - numberColumnWidth - 8;
+    const lineHeight = 15;
+
     for (const section of this.sections) {
-      page.drawText(safeText(section.title), {
-        x: MARGIN,
-        y: PAGE_HEIGHT - cursor - 11,
-        size: 11,
-        font: this.regular,
-        color: INK,
+      const lines = wrapText(safeText(section.title), this.regular, 11, titleWidth);
+      lines.forEach((line, index) => {
+        page.drawText(line, {
+          x: MARGIN,
+          y: PAGE_HEIGHT - cursor - 11 - index * lineHeight,
+          size: 11,
+          font: this.regular,
+          color: INK,
+        });
       });
       const number = String(section.page + 2);
       page.drawText(number, {
@@ -1227,7 +1303,7 @@ class DocumentBuilder {
         font: this.bold,
         color: INK,
       });
-      cursor += 24;
+      cursor += Math.max(24, lines.length * lineHeight + 9);
     }
   }
 
